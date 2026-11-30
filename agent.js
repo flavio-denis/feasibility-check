@@ -164,6 +164,15 @@ export async function runAgent(run, { neoAvailable, chromeAvailable = true }) {
 
   try {
     for await (const m of query({ prompt: firstPrompt(run.input), options })) {
+      if (m.type === 'system' && m.subtype === 'init') {
+        // BrowserOS without its paid "ultrafast" plan (server 0.0.104+) has no browser_target: every call then
+        // uses the profile in its "Default" folder, which must be the office profile. Nothing to bind.
+        const neoTools = (m.tools || []).filter(t => t.startsWith('mcp__browseros-neo__'))
+        if (neoTools.length && !neoTools.includes('mcp__browseros-neo__browser_target')) {
+          neoBound = true
+          run.emit('log', { text: 'BrowserOS cannot choose a profile here; using its default profile.' })
+        }
+      }
       handle(run, m)
     }
   } catch (e) {

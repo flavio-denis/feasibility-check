@@ -51,7 +51,7 @@ At least one of BrowserOS or Chrome must be available.
 
 - **Node.js:** install from [nodejs.org](https://nodejs.org) or with nvm: `nvm install 22 && nvm use 22`. This repo has an `.nvmrc`, so `nvm use` in the folder picks the right version.
 - **Claude Code:** `npm install -g @anthropic-ai/claude-code`, then run `claude login` once and sign in with your Claude account.
-- **BrowserOS:** install it, sign the office profile into the accounts you need, and make sure its MCP server is reachable at `http://127.0.0.1:9010/mcp` (the default). If your profile has a different name than `CIQ`, set `FEAS_NEO_PROFILE` (see [Settings](#settings)).
+- **BrowserOS:** install it, sign the office profile into the accounts you need, and make sure its MCP server is reachable at `http://127.0.0.1:9010/mcp` (the default). If your profile has a different name than `CIQ`, set `FEAS_NEO_PROFILE` (see [Settings](#settings)). Without BrowserOS's paid "ultrafast" plan, BrowserOS can't choose a profile and always uses the one in its `Default` folder, so keep your office profile there.
 - **Chrome:** the normal Google Chrome install. If it is not in the standard place, set `FEAS_CHROME_PATH`.
 
 ### About the Claude login
