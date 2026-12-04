@@ -1,7 +1,11 @@
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
-import { classifyProbe } from './detect.js'
-import { solverFor } from './solvers.js'
+import { classifyProbe, classifyBanners } from './detect.js'
+import { bannerSummary } from './report.js'
+import { CORE_PAGES, pagesOf } from './verdict.js'
+
+const PAGE_WORD = { category: 'category page', search: 'search page', detail: 'product page' }
+import { solverFor, SOLVERS } from './solvers.js'
 
 const HUMAN_TIMEOUT_MS = 15 * 60 * 1000
 const MAX_CAPTCHA_ASKS_PER_VENDOR = 3
@@ -26,6 +30,32 @@ export function captchaGate(blockedAt, rechecked) {
 export const CAPTCHA_RECHECK = 'not_asked_yet: many checks pass on their own. Wait 10 seconds (browser wait tool), run the probe and detect_block again, and take a screenshot. Only if it is still blocked, call ask_human again.'
 
 const text = t => ({ content: [{ type: 'text', text: typeof t === 'string' ? t : JSON.stringify(t) }] })
+const hostOf = u => { try { return new URL(u).hostname } catch { return '' } }
+
+// A pass needs a sentence about what was seen: a "Feasible" must never rest on an empty check.
+export const EVIDENCE_MIN = 15
+export function evidenceProblem(args) {
+  if (args.status !== 'pass' || !['dom', 'login', 'crawl', 'store'].includes(args.area)) return null
+  return String(args.evidence || '').trim().length < EVIDENCE_MIN
+    ? 'Not recorded: say in the evidence what you saw on the page (one short sentence, e.g. "36 tiles with name, price and picture").'
+    : null
+}
+
+/**
+ * Crawler-like visit through the residential proxy. The app, not the agent, decides what a block means:
+ * - the proxy never reached the site → not tested (unknown): a proxy problem is not the retailer's;
+ * - a check page (CAPTCHA, "just a moment", press-and-hold) from a vendor the BOT team can solve → bypass needed;
+ * - any other block, or a check with no sure solver → fail, which makes the retailer Not feasible.
+ */
+export function crawlCheck(args, { reached, error }) {
+  if (args.status === 'pass') return args
+  if (!reached) return { ...args, status: 'unknown', evidence: `The proxy did not reach the site${error ? ` (${error})` : ''}, so this page was not tested through a proxy.` }
+  if (args.status === 'unknown') return args
+  const vendor = String(args.vendor || '').toLowerCase()
+  const key = Object.keys(SOLVERS).find(k => vendor.includes(k))
+  if (args.challenge && key && SOLVERS[key].solver === 'yes') return { ...args, status: 'bypass_needed', evidence: `${String(args.evidence || '').trim()} The BOT team has a solver for ${key}.`.trim() }
+  return { ...args, status: 'fail' }
+}
 
 /**
  * In-process MCP server "feas", bound to one run.
@@ -41,18 +71,50 @@ export function makeFeasServer(run) {
     'record_check',
     'Record the result of one feasibility check as soon as you know it. Call again with the same area+page to overwrite.',
     {
-      area: z.enum(['open', 'bot', 'login', 'dom', 'banner', 'mla']),
+      area: z.enum(['open', 'bot', 'login', 'dom', 'banner', 'mla', 'store', 'crawl']),
       page: z.enum(['site', 'home', 'category', 'search', 'detail', 'store']),
       status: z.enum(['pass', 'fail', 'needs_csm', 'unknown', 'bypass_needed', 'account_needed', 'blocked'])
         .describe('bypass_needed = bot protection passed, or (open) the site only opened with a VPN. account_needed = login: prices need signing in and an account was used. blocked = no browser could reach this page\'s content.'),
       evidence: z.string().describe('Short plain evidence: what you saw, URL, vendor, cookie/localStorage key, count'),
       url: z.string().optional(),
       priceOnly: z.boolean().optional().describe('login/dom only: true when the ONLY problem on this page is that prices are missing (everything else is there). Some retailers are onboarded without prices.'),
-      screenshot: z.string().optional().describe('Optional. The app attaches the latest screenshot by itself.')
+      screenshot: z.string().optional().describe('Optional. The app attaches the latest screenshot by itself.'),
+      noAddress: z.boolean().optional().describe('dom:search only: true when the search results have no page address of their own (drop-down only, or the address does not change with the search word).'),
+      challenge: z.boolean().optional().describe('crawl only: true when a check page shows (CAPTCHA, "just a moment", press-and-hold); false for a plain block (access denied, 403, empty page).'),
+      vendor: z.string().optional().describe('crawl only: the bot-protection vendor detect_block named, if any.'),
+      banners: z.looseObject({ groups: z.array(z.looseObject({})).max(8) }).optional()
+        .describe('banner:home only: the output of window.__feasBanners(...), unchanged. Include it every time you record banner:home (a new record replaces the old one).')
     },
     async args => {
+      let note = ''
+      const problem = evidenceProblem(args)
+      if (problem) return text(problem)
+      if (['login', 'dom', 'crawl'].includes(args.area) && CORE_PAGES.includes(args.page) && !pagesOf(run.input).includes(args.page)) {
+        return text(`Not recorded: the ${PAGE_WORD[args.page]} was not chosen for this check. Open it only when banners, store pages or another chosen page need it, and record nothing else for it.`)
+      }
+      if (args.area === 'crawl') {
+        if (!run.proxyHelper) return text('Not recorded: no proxy is set up for this check, so skip the crawler-like visit.')
+        const site = hostOf(args.url) || hostOf(run.input.url)
+        const before = args.status
+        args = crawlCheck(args, { reached: run.proxyHelper.hostOk(site) || run.proxyHelper.hostOk(hostOf(run.input.url)), error: run.proxyHelper.lastError(site) })
+        if (args.status !== before) note = args.status === 'unknown' ? ' The proxy did not reach the site, so the app records this page as not tested.'
+          : args.status === 'bypass_needed' ? ' The BOT team has a solver for this check, so the app records it as bypass needed.'
+          : ' The app records this as blocked through the proxy.'
+      }
+      if (args.banners !== undefined) {
+        const { banners, ...rest } = args
+        args = rest
+        if (rest.area === 'banner') {
+          // The app decides how each banner can be collected; a bad measurement never loses the check itself.
+          try {
+            args.banners = classifyBanners(banners)
+            const b = args.banners
+            note = ` ${bannerSummary(b) || 'No banners were measured.'}${b.warnings.length ? ` Check: ${b.warnings.join(' ')}` : ''}`
+          } catch (e) { note = ` The banner measurements could not be read (${e.message}); recorded without them.` }
+        }
+      }
       run.recordCheck(args)
-      return text(`recorded ${args.area}:${args.page} = ${args.status}`)
+      return text(`recorded ${args.area}:${args.page} = ${args.status}.${note}`)
     }
   )
 
@@ -60,7 +122,7 @@ export function makeFeasServer(run) {
     'progress',
     'Tell the non-technical person watching what you are doing now. Call it when you start each stage and at key moments. One short plain sentence, no tool names or jargon.',
     {
-      stage: z.enum(['site', 'category', 'search', 'detail', 'banner', 'mla', 'finish']),
+      stage: z.enum(['site', 'category', 'search', 'detail', 'banner', 'mla', 'crawl', 'finish']),
       note: z.string().max(200)
     },
     async args => {
@@ -129,10 +191,21 @@ export function makeFeasServer(run) {
     }
   )
 
+  const proxyNewAddress = tool(
+    'proxy_new_address',
+    'Crawler-like visit only: switch the proxy to a new exit address in the same country for the next page loads. Use it once after a blocked page, then reload.',
+    {},
+    async () => {
+      if (!run.proxyHelper) return text('No proxy is set up for this check.')
+      run.proxyHelper.rotate()
+      return text('ok: new exit address. Reload the page now.')
+    }
+  )
+
   return createSdkMcpServer({
     name: 'feas',
     version: '1.0.0',
-    tools: [progress, recordCheck, detectBlock, askHuman],
+    tools: [progress, recordCheck, detectBlock, askHuman, proxyNewAddress],
     alwaysLoad: true,
     timeout: 60 * 60 * 1000 // ask_human may wait up to 15 min; leave headroom
   })

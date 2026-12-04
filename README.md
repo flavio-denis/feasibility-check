@@ -2,14 +2,14 @@
 
 A local web app that checks whether a retailer website can be onboarded. It follows the ROB SOP "Web Feasibility and Onboarding Document - ROB" (Confluence page 4098719902).
 
-You paste the retailer's website, and an AI agent opens it in a real browser. It walks the SOP checks page by page (home, category, search, product, plus banners and store pages if asked) and gives a verdict with evidence and screenshots. You only step in when the site asks to prove you are human, needs a VPN, or needs a login.
+You paste the retailer's website, and an AI agent opens it in a real browser. It walks the SOP checks page by page (the home page, then the pages you tick: category, search and product by default, plus banners and store pages if the ticket asks) and gives a verdict with evidence and screenshots. You only step in when the site asks to prove you are human, needs a VPN, or needs a login.
 
 Verdicts:
 
 | Verdict | Meaning |
 |---|---|
-| **Feasible** | The site opens as a shop, and on the category, search and product pages the prices and product data are there |
-| **Feasible (without prices)** | Your team decided to onboard although prices are not shown |
+| **Feasible** | The site opens as a shop, and on the ticked category, search and product pages the prices and product data are there |
+| **Feasible (without prices)** | Prices are not shown, and the CSM approved onboarding without them |
 | **Needs CSM** | A partial case the client/CSM must confirm (e.g. no login available, no default store, no search) |
 | **Not feasible** | Not an online shop, no product data, or a login that needs a one-time code every time |
 | **Manual check needed** | No browser could open the site (e.g. country block and no VPN); check it by hand |
@@ -70,7 +70,7 @@ The app uses the **Claude Agent SDK** with the Claude Code login on your compute
 2. Click **New check**.
 3. Paste the **website** (home page), then type the **retailer name** from the ticket. A name is suggested under the box (`bite.lt` gives `Bite-LT`); click it to use it.
 4. Optional: type the **client** (e.g. `Acme Foods`). The category, search and product pages are then checked with that client's brands (e.g. Crunchy, Choco, Nutty), and the report lists the brands used. If the site sells none of the client's brands, the pages are checked with other products and the result tells you to confirm with the CSM. Leave it empty to use any product.
-5. Tick **Banners** and/or **Store pages (multi-store)** if the ticket asks for them.
+5. Under **Pages to check**, keep the pages the ticket needs. Category, search and product are ticked by default; tick **Banners** and/or **Store pages** if the ticket asks for them. Only ticked pages are checked and judged. Banners are always looked for on the home, category and search pages, even when the category or search page is unticked. Every check opens the home page first (site, bot protection, default store).
 6. Click **Start check**. Allow desktop notifications when the browser asks, so you hear about "Your turn" moments while in another tab.
 7. Watch the page cards and the **What's happening** panel. Most checks take 1–6 minutes.
 8. If an amber **Your turn** card appears, do what it says in the named window (BrowserOS or Chrome), then click its button:
@@ -97,6 +97,15 @@ All optional. Set them before `npm start`, e.g. `PORT=4600 FEAS_NEO_PROFILE=Work
 | `FEAS_CONFIG_REPO` | `~/config` if it exists | `config` repo checkout for the "already onboarded" warning |
 | `FEAS_MAX_TURNS` | `150` | Maximum agent steps per check |
 | `FEAS_RUNS_DIR` | `./runs` | Where checks are saved |
+| `FEAS_PROXY_HOST` | not set | Residential proxy for the crawler-like visit, as `host:port` (Bright Data: `brd.superproxy.io:33335`) |
+| `FEAS_PROXY_USER` | not set | Proxy user name. For Bright Data (`brd-customer-…-zone-…`) the app adds the retailer's country and a session |
+| `FEAS_PROXY_PASS` | not set | Proxy password |
+
+### Crawler-like visit (residential proxy)
+
+With the three proxy settings set, every check ends by opening the home, category, search and product pages once more in a clean Chrome window that goes through a residential proxy in the retailer's country, with nobody solving anything. That is how onboarding fetches pages. If a page stays blocked there (also after a new proxy address), the result is **Not feasible**; a check page from a vendor the BOT team can solve (Cloudflare, PerimeterX) is a risk note instead. If the proxy itself does not connect, the result is unchanged and says "Not tested through a proxy".
+
+The proxy login stays in memory: a small helper inside the app adds it, so it never reaches the AI, the browser settings, the saved checks or the report. Without the settings this step is skipped.
 
 ---
 
@@ -133,7 +142,7 @@ npm start
 - **Bot protection** is checked once for the whole retailer: solved on the home page, then every page is checked in the same browser session. It is never a reason for "not feasible"; the report notes that onboarding needs a bypass.
 - **Country block:** you turn on a VPN and the check goes on. This also covers a page that keeps loading (often the store finder): the tool waits, reloads once, then asks for a VPN, hard-refreshes the page and continues. The report notes that onboarding needs a tunnel for that country. Without a VPN the blocked page is Manual check needed (for the home page, the whole result; for store pages, only the store pages).
 - **Login:** with an account (you sign in, or hand it to the tool) it is Feasible with the note "onboarding needs a login account". Signed in but still no prices gives Needs CSM ("Can the client provide an account that shows prices?"). No account gives Needs CSM. A login that needs a one-time code every time is Not feasible.
-- **Prices missing, everything else there:** the result lets your team choose **Onboard without prices** or **Ask the CSM**. *Change decision* undoes it.
+- **Prices missing, everything else there:** the result is Needs CSM, with the question "Can we onboard this retailer without prices?". When the CSM approves, click **CSM approved: onboard without prices** and the result becomes Feasible (without prices). *Undo approval* takes it back.
 - **Storefront inside a marketplace** (a shop on Trendyol, TMall, JD, a dark store): if its pages lead out to the main marketplace, the result is Needs CSM ("which site to onboard?").
 - **Store pages** (when ticked): set **3 pickup stores** (not delivery) on category pages, either 3 on one category or 1 each on 3 categories. The store changing is enough; prices don't have to change. Store locators you can only look at, and "check stock in store" boxes, don't count. Very slow store setting gives Needs CSM. This has its own line and never changes the main verdict.
 - **Banners** (when ticked): hero/promo images with links on the home page. Not supported for Amazon retailers (team policy).
