@@ -5,8 +5,9 @@ import { homedir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { runAgent, config } from './agent.js'
-import { computeVerdict } from './verdict.js'
-import { jiraSection, reportPage, verdictReason, nextSteps, statusPhrase, loginUsedOf } from './report.js'
+import { proxySettings, proxyConfigured, startProxyHelper, testProxy, countryOf } from './proxy.js'
+import { computeVerdict, CORE_PAGES } from './verdict.js'
+import { jiraSection, reportPage, verdictReason, nextSteps, statusPhrase, loginUsedOf, pageTable } from './report.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PORT = Number(process.env.PORT || 4545)
@@ -15,7 +16,7 @@ const RUNS_DIR = process.env.FEAS_RUNS_DIR || join(HERE, 'runs')
 const CONFIG_REPO = process.env.FEAS_CONFIG_REPO || (existsSync(join(homedir(), 'config', 'retailer')) ? join(homedir(), 'config') : '')
 const ACTIVE_LIMIT_MS = 60 * 60 * 1000 // agent working time; human waits don't count
 // Files the running app loaded at start. If any changes on disk, the app must be restarted before the next check.
-const CODE_FILES = ['server.js', 'agent.js', 'tools.js', 'verdict.js', 'report.js', 'detect.js', 'solvers.js', 'prompt.md']
+const CODE_FILES = ['server.js', 'agent.js', 'tools.js', 'verdict.js', 'report.js', 'detect.js', 'solvers.js', 'proxy.js', 'prompt.md']
 const BOOTED_AT = Date.now()
 const codeChanged = () => CODE_FILES.filter(f => { try { return statSync(join(HERE, f)).mtimeMs > BOOTED_AT } catch { return false } })
 mkdirSync(RUNS_DIR, { recursive: true })
@@ -118,9 +119,22 @@ async function drive(run, opts) {
       run.abort.abort('timeout')
     }
   }, 15000)
+  // Crawler-like visit: a helper adds the residential proxy login for a second, clean Chrome window.
+  const ps = proxySettings()
+  if (proxyConfigured(ps)) {
+    const country = countryOf(run.input.name, run.input.url)
+    try {
+      run.proxyHelper = await startProxyHelper(ps, country && country.code)
+      Object.assign(run.input, { proxy: true, proxyCountry: country ? country.code : null })
+      run.secrets.push(...[ps.user, ps.pass].filter(x => x.length >= 3)) // masked if they ever show up in a page
+    } catch (e) {
+      run.emit('warning', { text: `The residential proxy could not start (${e.message}), so this check is not tested through a proxy.` })
+    }
+  }
   try {
-    await runAgent(run, opts)
+    await runAgent(run, { ...opts, proxyPort: run.proxyHelper ? run.proxyHelper.port : null })
   } finally {
+    if (run.proxyHelper) await run.proxyHelper.close().catch(() => {})
     clearInterval(tick)
     finish(run)
     if (activeRun === run) activeRun = null
@@ -164,6 +178,7 @@ function summary(r) {
     checks: Object.fromEntries(Object.entries(r.checks || {}).map(([k, c]) => [k, { ...c, phrase: statusPhrase(c, { loginUsed: loginUsedOf(r) }) }])),
     verdict: r.verdict, usage: r.usage, rateLimit: r.rateLimit, startedAt: r.startedAt, endedAt: r.endedAt,
     jira,
+    pages: r.verdict ? pageTable(r) : null,
     decision: r.decision || null, decisionAt: r.decisionAt || null, warnings: r.warnings || [],
     reason: r.verdict ? verdictReason(r.checks, r.verdict, { loginUsed: loginUsedOf(r), endReason: r.endReason }) : null,
     next: r.verdict ? nextSteps(r.verdict, r.checks, r.result, r.input, { loginUsed: loginUsedOf(r) }) : null
@@ -231,6 +246,13 @@ async function neoReachable() {
   } catch { return false }
 }
 
+// The proxy test opens one tunnel (no page); it is cached so the setup chip does not use proxy traffic on every load.
+let proxyTest = null
+async function proxyStatus() {
+  if (!proxyTest || Date.now() - proxyTest.at > 5 * 60 * 1000) proxyTest = { at: Date.now(), ...(await testProxy()) }
+  return proxyTest
+}
+
 async function preflight() {
   const nodeMajor = Number(process.versions.node.split('.')[0])
   const chrome = findChrome()
@@ -243,6 +265,7 @@ async function preflight() {
     { name: 'BrowserOS (main browser)', ok: neo, detail: neo ? `Ready, profile ${config.neoProfile}` : chrome ? 'Not open. Checks will run in Chrome only. Start BrowserOS for the best results.' : 'Not open. Start BrowserOS.', blocking: !neo && !chrome },
     { name: 'Chrome (backup browser)', ok: !!chrome, detail: chrome ? 'Ready' : neo ? 'Not found. BrowserOS will be used alone, with no backup.' : 'Not found. Install Google Chrome or set FEAS_CHROME_PATH.', blocking: !neo && !chrome },
     { name: 'Claude login', ok: true, detail: apiKey ? 'API key env var found: it is removed for runs so your subscription login is used' : 'verified when a run starts (`claude login`)', blocking: false, warn: apiKey },
+    await (async () => { const p = await proxyStatus(); return { name: 'Residential proxy (optional)', ok: p.ok, detail: p.detail, blocking: false } })(),
     { name: 'Config repo (optional)', ok: !CONFIG_REPO || existsSync(join(CONFIG_REPO, 'retailer')), detail: CONFIG_REPO || 'FEAS_CONFIG_REPO not set and no ~/config folder; "already onboarded" check off', blocking: false }
   ]
   return { items, neo, chrome: !!chrome, model: config.model, busy: activeRun ? activeRun.id : null }
@@ -334,7 +357,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/preflight') return send(res, 200, await preflight())
 
     if (req.method === 'GET' && p === '/api/runs') {
-      const list = readdirSync(RUNS_DIR).filter(id => existsSync(join(RUNS_DIR, id, 'input.json'))).sort().reverse().slice(0, 50).map(id => {
+      const list = readdirSync(RUNS_DIR).filter(id => existsSync(join(RUNS_DIR, id, 'input.json'))).sort().reverse().slice(0, url.searchParams.has('all') ? undefined : 50).map(id => { // History asks for all; the 5 s poll only needs the newest
         const live = runs.get(id)
         const d = live || readJson(join(RUNS_DIR, id, 'result.json')) || { input: readJson(join(RUNS_DIR, id, 'input.json')), status: ownerAlive(join(RUNS_DIR, id)) ? 'running' : 'interrupted', startedAt: statSync(join(RUNS_DIR, id)).birthtimeMs }
         return {
@@ -357,6 +380,9 @@ const server = http.createServer(async (req, res) => {
       if (!name) return send(res, 400, { error: 'Retailer name is required.' })
       // Optional. One line, so it cannot add lines to the agent's first message.
       const client = String(b.client || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+      // Pages to check (category, search, product). Callers that send no list get all three, as before.
+      const pages = Array.isArray(b.pages) ? CORE_PAGES.filter(x => b.pages.includes(x)) : CORE_PAGES
+      if (!pages.length && !b.banner && !b.mla) return send(res, 400, { error: 'Choose at least one page to check.' })
       let homeUrl
       try { homeUrl = normalizeUrl(b.url) } catch (e) { return send(res, 400, { error: e.message }) }
       const pf = await preflight()
@@ -370,11 +396,11 @@ const server = http.createServer(async (req, res) => {
       if (reach.finalUrl && new URL(reach.finalUrl).hostname !== new URL(homeUrl).hostname) warnings.push(`Redirects to ${reach.finalUrl}`)
       if (reach.status && reach.status >= 400) warnings.push('The website turned away a quick test visit. This is common with bot protection; the browser check continues.')
       const onboarded = alreadyOnboarded(name, homeUrl)
-      if (onboarded.length) warnings.push(`Possibly already onboarded: ${onboarded.join(', ')}`)
+      if (onboarded.length) warnings.push(`Possibly already onboarded: the config repo already has ${onboarded.map(h => h.replace(/^retailer\//, '')).join(', ')}. Check this is not a duplicate before you onboard it.`)
 
       // Team policy: banners are not supported for Amazon retailers (ROB-23433, ROB-23439).
       const amazon = /(^|\.)amazon\.[a-z.]+$/i.test(new URL(homeUrl).hostname)
-      const run = createRun({ name, url: homeUrl, ...(client ? { client } : {}), banner: !!b.banner, mla: !!b.mla, ...(amazon && b.banner ? { bannerPolicy: 'banners are not supported for Amazon retailers' } : {}) })
+      const run = createRun({ name, url: homeUrl, ...(client ? { client } : {}), pages, banner: !!b.banner, mla: !!b.mla, rules: 2, ...(amazon && b.banner ? { bannerPolicy: 'banners are not supported for Amazon retailers' } : {}) })
       run.warnings = warnings
       for (const w of warnings) run.emit('warning', { text: w })
       if (run.input.bannerPolicy) run.recordCheck({ area: 'banner', page: 'home', status: 'fail', evidence: 'Banners are not supported for Amazon retailers (team policy).' })
@@ -411,7 +437,7 @@ const server = http.createServer(async (req, res) => {
           if (!username || !password) return send(res, 400, { error: 'Enter both the username and the password.' })
           if (username.length > 200 || password.length > 200) return send(res, 400, { error: 'That login is too long.' })
           run.creds = { username, password } // memory only; never written to disk, events or reports
-          run.secrets = [password, username].filter(x => x.length >= 3) // masked in everything the run writes
+          run.secrets = [...run.secrets, password, username].filter(x => x.length >= 3) // masked in everything the run writes
           run.loginUsed = true
           run.pendingHuman.done('credentials_ready')
           return send(res, 200, { ok: true })
@@ -422,7 +448,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (action === 'decision' && req.method === 'POST') {
-        // Team decision when prices are the only thing missing: onboard without prices, or ask the CSM.
+        // Prices are the only thing missing and the CSM approved onboarding without them ('no_price'), or the approval is undone.
         if (runs.has(id) && ['running', 'waiting_human'].includes(run.status)) return send(res, 409, { error: 'Wait for the check to finish.' })
         const b = await body(req)
         const decision = ['no_price', 'ask_csm'].includes(b.decision) ? b.decision : null

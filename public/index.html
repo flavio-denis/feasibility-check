@@ -21,11 +21,11 @@
   <nav class="nav" aria-label="Main"><a href="#/runs" data-nav="runs">History</a></nav>
   <div class="end">
     <a class="chip live hidden" id="liveChip" href="#/"><span class="dot"></span><span id="liveText"></span></a>
-    <button class="chip" id="setupChip" aria-haspopup="dialog" aria-expanded="false" aria-controls="setupPop"><span class="dot"></span><span id="setupText">Checking setup…</span></button>
+    <button class="chip" id="setupChip" aria-expanded="false" aria-controls="setupPop"><span id="setupIcon" aria-hidden="true"><span class="dot"></span></span><span id="setupText">Checking setup…</span></button>
+    <div class="popover hidden" id="setupPop"></div>
     <button class="iconbtn" id="themeBtn"></button>
     <a class="btn btn-primary newbtn" href="#/" id="newBtn" aria-label="New check"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>New check</span></a>
   </div>
-  <div class="popover hidden" id="setupPop" role="dialog" aria-label="Setup"></div>
 </header>
 
 <main id="view"></main>

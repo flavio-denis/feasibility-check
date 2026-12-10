@@ -27,17 +27,46 @@ const mmss = ms => { const s = Math.max(0, Math.round(ms / 1000)); return `${Str
 const took = ms => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` }
 // Only web addresses become links; anything else (e.g. "javascript:") is shown as text.
 const safeUrl = u => /^https?:\/\//i.test(String(u || '')) ? u : null
+// A test URL is linked only when it is one clean address (some carry a note, e.g. "(search box, term HiPP)").
+const linkable = u => /^https?:\/\/\S+$/i.test(String(u || ''))
+// Older runs saved "Possibly already onboarded: retailer/X (same name)"; show them in today's wording.
+const dupText = w => /retailer\//.test(w) ? `Possibly already onboarded: the config repo already has ${w.replace(/^Possibly already onboarded:\s*/, '').replace(/retailer\//g, '')}. Check this is not a duplicate before you onboard it.` : w
 const hostOf = u => { try { return new URL(u).hostname.replace(/^www\./, '') } catch { return u || '' } }
 const pathOf = u => { try { const x = new URL(u); return x.pathname === '/' && !x.search ? x.hostname.replace(/^www\./, '') : decodeURI(x.pathname + x.search) } catch { return u || '' } }
 let toastT
-function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => e.classList.remove('show'), 2000) }
+// Confirmations fade after 4 s; errors stay until dismissed so they can be read (WCAG 2.2.1).
+function toast(t, isError = false) {
+  const e = $('#toast')
+  clearTimeout(toastT)
+  e.classList.toggle('err', isError)
+  e.innerHTML = isError ? html`<span>${t}</span><button class="linkbtn" data-dismiss>Dismiss</button>`.s : esc(t)
+  e.classList.add('show')
+  announce(t)
+  if (!isError) toastT = setTimeout(() => e.classList.remove('show'), 4000)
+}
+const hideToast = () => $('#toast').classList.remove('show')
+document.addEventListener('click', e => { if (e.target.closest('#toast [data-dismiss]')) hideToast() })
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#toast').matches('.show.err')) hideToast() })
+
+// Redraws replace elements, so keyboard focus would fall back to the top of the page (WCAG 2.4.3).
+// Put it back on the same control, found again by its data attribute or id.
+const FOCUS_KEYS = ['data-toggle', 'data-act', 'data-answer', 'data-decide', 'data-f', 'data-page', 'data-step', 'data-q', 'data-shot', 'data-copy', 'data-mc', 'id']
+function keepFocus(box, draw, fallback) {
+  const a = document.activeElement
+  const k = box && a && a !== box && box.contains(a) ? FOCUS_KEYS.find(n => a.hasAttribute(n)) : null
+  const sel = k && `[${k}="${CSS.escape(a.getAttribute(k))}"]`
+  draw()
+  const same = sel && box.querySelector(sel)
+  const el = same && !same.disabled ? same : fallback && document.querySelector(fallback)
+  if (el) el.focus({ preventScroll: true })
+}
 function announce(t) { $('#announce').textContent = t }
 async function copy(text, htmlText, done = 'Copied') {
   try {
     if (htmlText && window.ClipboardItem) await navigator.clipboard.write([new ClipboardItem({ 'text/html': new Blob([htmlText], { type: 'text/html' }), 'text/plain': new Blob([text], { type: 'text/plain' }) })])
     else await navigator.clipboard.writeText(text)
     toast(done)
-  } catch (e) { toast('Copy failed: ' + e.message) }
+  } catch (e) { toast('Copy failed: ' + e.message, true) }
 }
 
 // ---------- icons and statuses ----------
@@ -51,6 +80,7 @@ const SVG = {
   dash: '<svg viewBox="0 0 24 24"><path d="M8 12h8"/></svg>',
   chev: '<svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>',
   right: '<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>',
+  left: '<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>',
   copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h9"/></svg>',
   ext: '<svg viewBox="0 0 24 24"><path d="M14 5h5v5M19 5l-8 8M18 14v5H5V6h5"/></svg>',
   key: '<svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/></svg>',
@@ -76,11 +106,13 @@ const VERDICT = {
   'Manual check needed': { s: 'blocked' },
   Incomplete: { s: 'unknown' }
 }
+// Results-table states (sent by the server) to the status icons and colours above.
+const PAGE_STATE = { pass: 'pass', fail: 'fail', csm: 'needs_csm', manual: 'blocked', notrun: 'notrun' }
 const si = (s, small) => s === 'current'
   ? html`<span class="si ${small ? 'sm' : ''} s-current"><span class="spin"></span></span>`
   : html`<span class="si ${small ? 'sm' : ''} s-${s}" aria-hidden="true">${raw(STATUS[s]?.icon || '')}</span>`
 const label = (s, text) => html`<span class="label s-${s}">${si(s, true)}${text || STATUS[s]?.word}</span>`
-const verdictLabel = (v, noPrice) => label(VERDICT[v]?.s || 'unknown', v === 'Manual check needed' ? 'Manual check' : noPrice && v === 'Feasible' ? 'Feasible, no prices' : v)
+const verdictLabel = (v, noPrice) => label(VERDICT[v]?.s || 'unknown', noPrice && v === 'Feasible' ? 'Feasible (without prices)' : v)
 const statusWord = s => ({ elsewhere: 'Running in another window', running: 'Checking', waiting_human: 'Your turn', done: 'Done', incomplete: 'Ended early', cancelled: 'Cancelled', interrupted: 'Interrupted' })[s] || s
 
 // ---------- theme: one click toggles light / dark ----------
@@ -107,33 +139,45 @@ function toggleSetup(open) {
   if (willOpen) pop.style.right = `${Math.max(8, window.innerWidth - btn.getBoundingClientRect().right)}px`
 }
 $('#setupChip').onclick = e => { e.stopPropagation(); toggleSetup() }
+$('#setupPop').addEventListener('change', e => { if (e.target.id === 'chime') localStorage.setItem('feas.chime', e.target.checked ? '1' : '0') })
 document.addEventListener('click', e => { if (!e.target.closest('.popover')) toggleSetup(false) })
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !document.querySelector('dialog[open]') && !$('#setupPop').classList.contains('hidden')) { toggleSetup(false); $('#setupChip').focus() } })
 document.addEventListener('click', e => { const c = e.target.closest('dialog [data-close]'); if (c) c.closest('dialog').close() })
 
 // ---------- stage model (SOP order; bot protection belongs to the whole site) ----------
 const STAGES = [
-  { id: 'site', name: 'Site and bot protection', page: 'home', keys: ['open:site', 'bot:site', 'bot:home'], req: ['open:site', 'bot:site'] },
-  { id: 'category', name: 'Category page', page: 'category', keys: ['login:category', 'dom:category', 'bot:category'], req: ['login:category', 'dom:category'] },
-  { id: 'search', name: 'Search page', page: 'search', keys: ['login:search', 'dom:search', 'bot:search'], req: ['login:search', 'dom:search'] },
-  { id: 'detail', name: 'Product page', page: 'detail', keys: ['login:detail', 'dom:detail', 'bot:detail'], req: ['login:detail', 'dom:detail'] },
+  { id: 'site', name: 'Home page', page: 'home', keys: ['open:site', 'bot:site', 'bot:home', 'store:home'], req: ['open:site', 'bot:site'] },
+  // core: shown only when the page was chosen (checks from before the choice existed have no input.pages: all three).
+  { id: 'category', name: 'Category page', page: 'category', keys: ['login:category', 'dom:category', 'bot:category'], req: ['login:category', 'dom:category'], core: true },
+  { id: 'search', name: 'Search page', page: 'search', keys: ['login:search', 'dom:search', 'bot:search'], req: ['login:search', 'dom:search'], core: true },
+  { id: 'detail', name: 'Product page', page: 'detail', keys: ['login:detail', 'dom:detail', 'bot:detail'], req: ['login:detail', 'dom:detail'], core: true },
   { id: 'store', name: 'Store selection', page: 'store', keys: ['store:site'], legacy: true }, // checks before 2026-11-08 only
-  { id: 'banner', name: 'Banners', page: 'home', keys: ['banner:home'], opt: 'banner' },
-  { id: 'mla', name: 'Store pages', page: 'category', keys: ['mla:store'], opt: 'mla' }
+  { id: 'banner', name: 'Banners', page: 'home', keys: ['banner:home', 'banner:category', 'banner:search'], opt: 'banner' },
+  { id: 'mla', name: 'Store pages', page: 'category', keys: ['mla:store'], opt: 'mla' },
+  // Shown when the check went through the residential proxy (input.proxy), or when such checks were recorded.
+  { id: 'crawl', name: 'Crawler-like visit', page: 'home', keys: ['crawl:home', 'crawl:category', 'crawl:search', 'crawl:detail'], show: 'proxy' }
 ]
 const STAGE_NAME = Object.fromEntries(STAGES.map(s => [s.id, s.name]))
-const AREA = { open: 'Site opens', bot: 'Bot protection', login: 'Login', dom: 'Product data', store: 'Store', banner: 'Banners', mla: 'Pickup stores' }
+// Same names as the report (report.js AREA_LABEL / PAGE_TITLE): keep the two in step.
+const AREA = { open: 'Site opens', bot: 'Bot protection', login: 'Login', dom: 'Product data', store: 'Store selection', crawl: 'Crawler-like visit', banner: 'Banners', mla: 'Store pages' }
 const PAGE_LABEL = { site: 'Site', home: 'Home page', category: 'Category page', search: 'Search page', detail: 'Product page', store: 'Store pages' }
 const RANK = ['fail', 'blocked', 'needs_csm', 'unknown', 'bypass_needed', 'account_needed', 'pass']
 const SEG = { pass: 'done', bypass_needed: 'done', account_needed: 'done', fail: 'bad', needs_csm: 'warn', blocked: 'warn', unknown: 'neutral', skipped: 'neutral', notrun: 'neutral', pending: '' }
 const isLiveStatus = s => ['running', 'waiting_human'].includes(s)
 
+// Banners are checked on the home, category and search pages. "No banners" on one of them is normal when another
+// page has banners (same rule as the verdict), so it shows as a neutral dash, not a red cross.
+const softFail = (stage, c, recs) => stage.id === 'banner' && c.status === 'fail' && recs.some(x => x.status === 'pass')
+const BANNER_PAGE = { home: 'Home', category: 'Category', search: 'Search', detail: 'Product' }
+// Cards whose lines come from several pages (banners, the crawler-like visit) name the page on each line.
+const perPage = stage => (stage.id === 'banner' && stage.recs.length > 1) || stage.id === 'crawl'
+const checkName = (stage, c) => perPage(stage) ? `${AREA[c.area]}, ${(PAGE_LABEL[c.page] || c.page).toLowerCase()}` : AREA[c.area]
 function buildStages(run) {
   const { checks = {}, input = {}, result } = run
   const live = isLiveStatus(run.status)
   const urls = (result && result.testUrls) || {}
   const siteDead = ['fail', 'blocked'].includes(checks['open:site']?.status)
-  const visible = STAGES.filter(s => s.legacy ? checks[s.keys[0]] : !s.opt || input[s.opt] || checks[s.keys[0]])
+  const visible = STAGES.filter(s => s.legacy ? checks[s.keys[0]] : s.core ? !input.pages || input.pages.includes(s.id) : !(s.opt || s.show) || input[s.opt || s.show] || s.keys.some(k => checks[k]))
   const reported = live && run.progressStage
   let currentSet = false
   return visible.map(s => {
@@ -142,7 +186,7 @@ function buildStages(run) {
     let status
     if (!recs.length) status = live && !siteDead ? 'pending' : 'notrun'
     else if (recs.every(c => c.status === 'unknown')) status = 'skipped'
-    else status = RANK.find(r => recs.some(c => c.status === r)) || 'pass'
+    else status = RANK.find(r => recs.some(c => c.status === r && !softFail(s, c, recs))) || 'pass'
     let current = false
     if (live && !siteDead) {
       // The agent reports where it is (progress tool); older runs fall back to the first unfinished stage.
@@ -208,13 +252,13 @@ function feedEntry(ev, run) {
       // The run's current wording wins over the wording saved in old events.
       const phrase = run.checks?.[`${d.area}:${d.page}`]?.phrase || d.phrase || STATUS[d.status]?.word
       // Site-wide results read on their own ("Site opens", "Bot protection, bypass needed"); page results get the page name.
-      const text = d.page === 'site' || d.area === 'bot' ? (d.area === 'bot' && !/^Bot/.test(phrase) ? `Bot protection: ${phrase}` : phrase) : `${where}: ${phrase}`
+      const text = d.page === 'site' || d.area === 'bot' ? (d.area === 'bot' && !/^Bot/.test(phrase) ? `Bot protection: ${phrase}` : phrase) : d.area === 'banner' || d.area === 'crawl' ? `${AREA[d.area]}, ${where.toLowerCase()}: ${phrase}` : `${where}: ${phrase}`
       return { t: ev.t, kind: 'res', status: d.status, text }
     }
     case 'human': return { t: ev.t, kind: 'you', text: d.kind === 'captcha' ? `Waiting for you to solve the check in the ${WIN(d.browser)} window.` : d.kind === 'vpn' ? `Waiting for you to turn on a VPN${d.country ? ` set to ${d.country}` : ''}.` : d.kind === 'login' ? 'Waiting for you to sign in or give the tool a login.' : `Waiting for your answer: ${d.message}` }
     case 'human_done': return { t: ev.t, kind: 'you', text: ANSWER[d.answer] || `You answered: ${d.answer}` }
     case 'error': return { t: ev.t, kind: 'err', text: friendly(d.message), tech: d.message }
-    case 'warning': return { t: ev.t, kind: 'warn', text: d.text }
+    case 'warning': return { t: ev.t, kind: 'warn', text: dupText(d.text) }
     case 'status': return d.status === 'running' && !run._started ? (run._started = true, { t: ev.t, kind: 'step', text: 'Check started.' }) : null
     case 'done': return { t: ev.t, kind: 'step', text: d.status === 'done' ? `Check finished: ${d.verdict?.core}.` : d.status === 'cancelled' ? 'Check cancelled.' : d.endReason === 'rate_limited' ? 'Stopped: Claude usage limit reached.' : 'Check ended early.' }
     case 'log': {
@@ -257,7 +301,7 @@ function notify(title, body) { try { if (Notification.permission === 'granted' &
 
 // ---------- setup + live run chip ----------
 let preflight = null
-const SETUP_NAME = { 'Node 20+': 'App runtime', 'Claude login': 'Claude', 'Config repo (optional)': 'Already-onboarded check' }
+const SETUP_NAME = { 'Node 20+': 'App runtime', 'Claude login': 'Claude', 'Config repo (optional)': 'Already-onboarded check', 'Residential proxy (optional)': 'Residential proxy' }
 async function loadSetup() {
   try { preflight = await api('/api/preflight') } catch { return }
   const bad = preflight.items.filter(i => i.blocking && !i.ok)
@@ -265,12 +309,13 @@ async function loadSetup() {
   $('#setupChip').className = `chip ${bad.length ? 'bad' : warn.length ? 'warn' : ''}`
   $('#setupText').textContent = bad.length ? 'Setup problem' : warn.length ? 'Ready, with a note' : 'Ready'
   $('#setupChip').setAttribute('aria-label', `Setup: ${$('#setupText').textContent}`)
+  $('#setupIcon').innerHTML = si(bad.length ? 'fail' : warn.length ? 'needs_csm' : 'pass', true).s
   $('#setupPop').innerHTML = html`<h3>Setup</h3>${preflight.items.map(i => {
     const optional = /Config repo/.test(i.name)
-    const s = i.ok && !i.warn ? 'pass' : i.blocking ? 'fail' : optional ? 'notrun' : 'needs_csm'
+    const s = /^Off/.test(i.detail || '') ? 'notrun' : i.ok && !i.warn ? 'pass' : i.blocking ? 'fail' : optional ? 'notrun' : 'needs_csm'
     const detail = optional ? (/not set/.test(i.detail) ? 'Off (optional)' : 'On') : /Claude login/.test(i.name) ? (i.warn ? 'An API key is set; it is ignored and your Claude login is used.' : 'Uses your Claude login. Checked when a check starts.') : i.detail
     return html`<div class="setup-row">${si(s, true)}<div>${SETUP_NAME[i.name] || i.name}<small>${detail}</small></div></div>`
-  })}`.s
+  })}<label class="setup-row setup-opt"><input type="checkbox" id="chime" ${localStorage.getItem('feas.chime') === '1' ? 'checked' : ''}><span>Play a sound when it’s your turn<small>Useful when the app is in another tab.</small></span></label>`.s
 }
 
 async function pollLive() {
@@ -292,15 +337,31 @@ async function pollLive() {
 
 // ---------- router ----------
 let cleanup = null
-function route() {
+let routed = false
+// After moving to another screen, put focus on its heading so keyboard and screen-reader users start there.
+// Not on the first load, and not on New check (its first field takes focus).
+const focusHeading = () => {
+  const first = !routed
+  routed = true
+  const h = view.querySelector('h1')
+  if (first || !h) return
+  h.tabIndex = -1
+  h.focus({ preventScroll: true })
+}
+async function route() {
   if (cleanup) { cleanup(); cleanup = null }
   const h = location.hash || '#/'
+  const [path, qs] = h.split('?')
   const run = h.match(/^#\/runs\/([\w.-]+)$/)
+  const onNew = !run && path !== '#/runs'
   $('[data-nav="runs"]').removeAttribute('aria-current')
-  view.className = ''
+  // One primary button per screen: the header button is quiet while the form's "Start check" is on screen.
+  $('#newBtn').classList.toggle('btn-primary', !onNew)
+  view.className = onNew ? 'narrow' : ''
   window.scrollTo(0, 0)
-  if (run) { view.className = 'wide'; return showRun(run[1]) }
-  if (h === '#/runs') { $('[data-nav="runs"]').setAttribute('aria-current', 'page'); return showHistory() }
+  if (run) { view.className = 'wide'; await showRun(run[1]); return focusHeading() }
+  if (path === '#/runs') { $('[data-nav="runs"]').setAttribute('aria-current', 'page'); await showHistory(new URLSearchParams(qs)); return focusHeading() }
+  routed = true
   showNew((h.match(/[?&]again=([\w.-]+)/) || [])[1])
 }
 window.addEventListener('hashchange', () => { route(); pollLive() })
@@ -320,7 +381,29 @@ function suggestName(url) {
   return tld.length === 2 ? `${name}-${tld.toUpperCase()}` : name
 }
 
+// ---------- one check in a list (History and Recent checks) ----------
+const OPT_NAME = { banner: 'Banners', mla: 'Store pages' }
+const histHead = () => html`<div class="hist-head" aria-hidden="true"><span>Retailer</span><span>Result</span><span>Started</span><span></span></div>`
+const histRow = r => {
+  const opt = Object.entries(r.optional || {})
+  return html`<a class="hist-row" href="#/runs/${r.id}">
+    <div class="who"><b>${r.name}</b><small>${r.host}${r.client ? ` · for ${r.client}` : ''}</small></div>
+    <div class="res">${r.verdict ? verdictLabel(r.verdict, r.withoutPrices) : label('unknown', statusWord(r.status))}${opt.map(([k, v]) => html`<small>${OPT_NAME[k] || k}: ${v}</small>`)}</div>
+    <time>${when(r.startedAt)}${r.endedAt ? html`<small>took ${took(r.endedAt - r.startedAt)}</small>` : ''}</time>
+    ${raw(SVG.right)}
+  </a>`
+}
+
 // ---------- screen: new check ----------
+// Pages to check, in this order (user, 2026-12-02). Category, search and product are ticked by default.
+const CORE_IDS = ['category', 'search', 'detail']
+const PAGE_OPTS = [
+  { id: 'category', core: true, name: 'Category page', hint: 'A product list from the menu: prices, stock and product data' },
+  { id: 'search', core: true, name: 'Search page', hint: 'Search results for a product word' },
+  { id: 'detail', core: true, name: 'Product page', hint: 'One product: price, stock, pictures and details' },
+  { id: 'banner', name: 'Banners', hint: 'Promo images and tiles with links, on the home, category and search pages' },
+  { id: 'mla', name: 'Store pages', hint: 'Multi-store: set 3 pickup stores on category pages' }
+]
 async function showNew(againId) {
   document.title = 'New check · Feasibility check'
   setFavicon(false)
@@ -330,10 +413,7 @@ async function showNew(againId) {
   const bad = preflight ? preflight.items.filter(i => i.blocking && !i.ok) : []
   const p = prefill ? prefill.input : {}
   view.innerHTML = html`
-    <div>
-      <h1>Check a retailer</h1>
-      <p class="lede">Paste the retailer’s website. We open it, check each page the way the SOP describes and give you a verdict with evidence. You only step in if the site asks to prove you are human.</p>
-    </div>
+    <h1>Check a retailer</h1>
     <section class="card pad">
       ${busy ? html`<div class="notice info" style="margin-bottom:16px"><div style="flex:1"><b>${busy.name}</b> is being checked right now. One check runs at a time.</div><a class="btn btn-sm btn-primary" href="#/runs/${busy.id}">Open it</a></div>` : ''}
       ${bad.map(b => html`<div class="notice bad" style="margin-bottom:16px"><div><b>${b.name}:</b> ${b.detail}</div></div>`)}
@@ -354,28 +434,23 @@ async function showNew(againId) {
           <input class="input" id="client" name="client" placeholder="e.g. Acme Foods" maxlength="80" value="${p.client || ''}" aria-describedby="clientHint" style="max-width:320px">
           <div class="hint" id="clientHint">The category, search and product pages are checked with this client’s brands (e.g. Crunchy, Choco for Acme Foods). Leave empty to use any product.</div>
         </div>
-        <fieldset class="field" style="border:0;padding:0;margin:0">
-          <legend style="font-size:13px;font-weight:500;margin-bottom:6px">Also check (if the ticket asks)</legend>
+        <fieldset class="field" id="pagesSet" style="border:0;padding:0;margin:0" aria-describedby="pagesHint pagesErr">
+          <legend style="font-size:13px;font-weight:500;margin-bottom:6px">Pages to check</legend>
           <div class="opts">
-            <label class="opt"><input type="checkbox" name="banner" ${p.banner ? 'checked' : ''}><div><b>Banners on the home page</b><span>Big promo images and tiles with links</span></div></label>
-            <label class="opt"><input type="checkbox" name="mla" ${p.mla ? 'checked' : ''}><div><b>Store pages (multi-store)</b><span>Set 3 pickup stores on category pages</span></div></label>
+            ${PAGE_OPTS.map(o => html`<label class="opt"><input type="checkbox" name="${o.id}" ${(o.core ? (p.pages || CORE_IDS).includes(o.id) : p[o.id]) ? 'checked' : ''}><div><b>${o.name}</b><span>${o.hint}</span></div></label>`)}
           </div>
+          <div class="hint" id="pagesHint">Every check opens the home page first: the site, bot protection and the default store. Untick pages the ticket does not need.</div>
+          <div class="error hidden" id="pagesErr" role="alert"></div>
         </fieldset>
         <div class="row">
           <button class="btn btn-primary btn-lg" id="start" type="submit" ${busy || bad.length ? 'disabled' : ''}>Start check</button>
-          <span class="faint" style="font-size:12.5px">${busy ? 'Wait for the running check, or cancel it first.' : bad.length ? 'Fix the setup problem above first.' : 'Opens a browser window.'}</span>
+          <span class="faint" style="font-size:12.5px">${busy ? 'Wait for the running check, or cancel it first.' : bad.length ? 'Fix the setup problem above first.' : window.Notification && Notification.permission === 'default' ? 'Opens a browser window. Your browser will then ask to show notifications, so you hear when it’s your turn.' : 'Opens a browser window.'}</span>
         </div>
       </form>
     </section>
     <section class="card">
       <div class="card-head"><h2>Recent checks</h2><span class="spacer"></span>${list.length ? html`<a class="btn btn-sm btn-quiet" href="#/runs">See all</a>` : ''}</div>
-      ${list.length ? list.slice(0, 5).map(r => html`
-        <div class="recent-row">
-          <div><b>${r.name}</b><small>${r.host}${r.client ? ` · for ${r.client}` : ''}</small></div>
-          ${r.verdict ? verdictLabel(r.verdict, r.withoutPrices) : label('unknown', statusWord(r.status))}
-          <time>${when(r.startedAt)}</time>
-          <div class="row" style="gap:2px"><a class="btn btn-sm btn-quiet" href="#/runs/${r.id}">Open</a><a class="btn btn-sm btn-quiet again" href="#/?again=${r.id}">Run again</a></div>
-        </div>`) : html`<div class="empty" style="padding:28px">Your checks will show up here.</div>`}
+      ${list.length ? html`<div class="hist">${histHead()}${list.slice(0, 5).map(histRow)}</div>` : html`<div class="empty" style="padding:28px">Your checks will show up here.</div>`}
     </section>`.s
 
   const f = $('#form'), url = $('#url'), name = $('#name')
@@ -390,75 +465,131 @@ async function showNew(againId) {
   name.addEventListener('input', () => { showSuggestion(); $('#nameErr').classList.add('hidden'); name.removeAttribute('aria-invalid') })
   url.addEventListener('input', () => { showSuggestion(); $('#urlErr').classList.add('hidden'); url.removeAttribute('aria-invalid') })
   showSuggestion()
+  $('#pagesSet').addEventListener('change', () => { $('#pagesErr').classList.add('hidden'); f.category.removeAttribute('aria-invalid') })
   url.addEventListener('blur', () => { const v = url.value.trim(); if (v && !/^https?:\/\//i.test(v)) url.value = 'https://' + v })
-  const err = (sel, input, msg) => { const e = $(sel); e.textContent = msg; e.classList.remove('hidden'); input.setAttribute('aria-invalid', 'true'); input.focus() }
+  const err = (sel, input, msg) => { const e = $(sel); e.textContent = msg; e.classList.remove('hidden'); input.setAttribute('aria-invalid', 'true'); return input }
+  const looksLikeSite = v => { try { const x = new URL(/^https?:\/\//i.test(v) ? v : 'https://' + v); return /^https?:$/.test(x.protocol) && x.hostname.includes('.') } catch { return false } }
   f.onsubmit = async e => {
     e.preventDefault()
     const u = url.value.trim(), n = name.value.trim()
-    if (!u) return err('#urlErr', url, 'Paste the retailer’s website address.')
-    if (!n) return err('#nameErr', name, 'Add the retailer name from the ticket.')
+    const bad = []
+    if (!u) bad.push(err('#urlErr', url, 'Paste the retailer’s website address.'))
+    else if (!looksLikeSite(u)) bad.push(err('#urlErr', url, 'This is not a website address. Example: https://www.example.com/'))
+    if (!n) bad.push(err('#nameErr', name, 'Add the retailer name from the ticket.'))
+    const ticked = PAGE_OPTS.filter(o => f[o.id].checked).map(o => o.id)
+    if (!ticked.length) bad.push(err('#pagesErr', f.category, 'Tick at least one page to check.'))
+    if (bad.length) return bad[0].focus()
     const btn = $('#start'); btn.disabled = true; btn.innerHTML = '<span class="spin" style="border-color:rgba(255,255,255,.4);border-top-color:#fff"></span> Starting…'
     if (window.Notification && Notification.permission === 'default') Notification.requestPermission()
     try {
-      const r = await api('/api/runs', { method: 'POST', body: JSON.stringify({ name: n, url: u, client: f.client.value.trim(), banner: f.banner.checked, mla: f.mla.checked }) })
+      const r = await api('/api/runs', { method: 'POST', body: JSON.stringify({ name: n, url: u, client: f.client.value.trim(), pages: CORE_IDS.filter(k => ticked.includes(k)), banner: ticked.includes('banner'), mla: ticked.includes('mla') }) })
       location.hash = `#/runs/${r.id}`
     } catch (ex) {
       btn.disabled = false; btn.textContent = 'Start check'
       const m = ex.message
-      if (/not reachable/i.test(m)) err('#urlErr', url, 'We couldn’t reach this website. Check the address, or the site may be down.')
-      else if (/already in progress/i.test(m)) err('#urlErr', url, 'Another check is running. Wait for it or cancel it first.')
-      else if (/name/i.test(m)) err('#nameErr', name, m)
-      else err('#urlErr', url, m)
+      if (/not reachable/i.test(m)) err('#urlErr', url, 'We couldn’t reach this website. Check the address, or the site may be down.').focus()
+      else if (/already in progress/i.test(m)) err('#urlErr', url, 'Another check is running. Wait for it or cancel it first.').focus()
+      else if (/name/i.test(m)) err('#nameErr', name, m).focus()
+      else err('#urlErr', url, m).focus()
     }
   }
   if (!p.url) url.focus()
 }
 
 // ---------- screen: history ----------
-async function showHistory() {
+const PAGE_SIZE = 10 // about one screen of rows, so paging replaces long scrolling
+// Page buttons: first, last and the pages around the current one; longer gaps become "…".
+function pageList(cur, total) {
+  const keep = [...new Set([1, cur - 1, cur, cur + 1, total])].filter(n => n >= 1 && n <= total).sort((a, b) => a - b)
+  const out = []
+  for (const n of keep) {
+    const prev = out[out.length - 1]
+    if (prev && n - prev === 2) out.push(n - 1)
+    else if (prev && n - prev > 2) out.push('…')
+    out.push(n)
+  }
+  return out
+}
+
+async function showHistory(params = new URLSearchParams()) {
   document.title = 'History · Feasibility check'
   setFavicon(false)
-  const list = await api('/api/runs').catch(() => [])
+  const list = await api('/api/runs?all=1').catch(() => [])
   const FILTERS = ['All', 'Feasible', 'Not feasible', 'Needs CSM', 'Manual check needed', 'Incomplete']
-  let q = '', f = 'All'
+  // Filter, search and page live in the address, so Back from a check returns to the same page.
+  let f = FILTERS.includes(params.get('f')) ? params.get('f') : 'All'
+  let page = Math.max(1, parseInt(params.get('page'), 10) || 1)
+  const query = () => $('#q').value.trim()
   const verdictOf = r => r.verdict || 'Incomplete'
-  const hit = r => !q || `${r.name} ${r.host} ${r.client || ''}`.toLowerCase().includes(q)
+  const hit = r => !query() || `${r.name} ${r.host} ${r.client || ''}`.toLowerCase().includes(query().toLowerCase())
   view.innerHTML = html`
-    <div class="row"><h1 style="flex:1">History</h1><input class="input" id="q" type="search" placeholder="Search retailer or website" aria-label="Search retailer or website" style="max-width:280px;height:38px"></div>
-    <div class="filters" id="filters" role="group" aria-label="Filter by verdict"></div>
-    <section class="card" id="histCard"></section>`.s
-  const row = r => html`<a class="hist-row" href="#/runs/${r.id}">
-      <div><b>${r.name}</b><small>${r.host}${r.client ? ` · for ${r.client}` : ''}</small></div>
-      <div>${r.verdict ? verdictLabel(r.verdict, r.withoutPrices) : label('unknown', statusWord(r.status))}</div>
-      <small class="vend">${(r.vendors || []).length ? `Bot protection: ${r.vendors.join(', ')}` : ''}</small>
-      <time>${when(r.startedAt)}${r.endedAt ? html`<br>${took(r.endedAt - r.startedAt)}` : ''}</time>
-      ${raw(SVG.right)}
-    </a>`
-  const render = () => {
-    $('#filters').innerHTML = FILTERS.map(x => html`<button class="filter" data-f="${x}" aria-pressed="${x === f}">${x === 'Manual check needed' ? 'Manual check' : x}<small>${list.filter(r => hit(r) && (x === 'All' || verdictOf(r) === x)).length}</small></button>`.s).join('')
-    const groups = new Map()
+    <div class="row"><h1 style="flex:1">History</h1><input class="input" id="q" type="search" value="${params.get('q') || ''}" placeholder="Search retailer or website" aria-label="Search retailer or website" style="max-width:280px;height:38px"></div>
+    <div class="hist-wrap" id="histWrap">
+      <div class="hist-bar">
+        <div class="filters" id="filters" role="group" aria-label="Filter by verdict"></div>
+        ${histHead()}
+      </div>
+      <section class="card hist-card" id="histCard" aria-label="Checks"></section>
+    </div>`.s
+  const render = () => keepFocus($('#histWrap'), draw, '#histCard [aria-current="page"]')
+  const draw = () => {
+    $('#filters').innerHTML = FILTERS.map(x => html`<button class="filter" data-f="${x}" aria-pressed="${x === f}">${x}<small>${list.filter(r => hit(r) && (x === 'All' || verdictOf(r) === x)).length}</small></button>`.s).join('')
+    const byRetailer = new Map()
     for (const r of list.filter(r => hit(r) && (f === 'All' || verdictOf(r) === f))) {
       const k = `${(r.name || '').toLowerCase()}|${r.host}`
-      if (!groups.has(k)) groups.set(k, [])
-      groups.get(k).push(r)
+      if (!byRetailer.has(k)) byRetailer.set(k, [])
+      byRetailer.get(k).push(r)
     }
-    $('#histCard').innerHTML = groups.size
-      ? html`<div class="hist">${[...groups.values()].map(g => html`${row(g[0])}${g.length > 1 ? html`<details class="earlier"><summary>${g.length - 1} earlier check${g.length > 2 ? 's' : ''}</summary>${g.slice(1).map(row)}</details>` : ''}`)}</div>`.s
+    const groups = [...byRetailer.values()]
+    const pages = Math.max(1, Math.ceil(groups.length / PAGE_SIZE))
+    page = Math.min(page, pages)
+    const shown = groups.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+    const first = (page - 1) * PAGE_SIZE + 1, checks = groups.reduce((n, g) => n + g.length, 0)
+    $('#histWrap').classList.toggle('no-rows', !groups.length)
+    $('#histCard').innerHTML = groups.length
+      ? html`<div class="hist">${shown.map(g => html`${histRow(g[0])}${g.length > 1 ? html`<details class="earlier"><summary>${g.length - 1} earlier check${g.length > 2 ? 's' : ''}</summary>${g.slice(1).map(histRow)}</details>` : ''}`)}</div>
+        <div class="hist-foot">
+          <span>${pages > 1 ? `${first}–${first + shown.length - 1} of ${groups.length} retailers` : `${groups.length} retailer${groups.length > 1 ? 's' : ''}`} · ${checks} check${checks > 1 ? 's' : ''}</span>
+          ${pages > 1 ? html`<nav class="pager" aria-label="Pages">
+            <button class="btn btn-sm" data-step="-1" ${page === 1 ? 'disabled' : ''}>${raw(SVG.left)} Previous</button>
+            ${pageList(page, pages).map(n => n === '…' ? html`<span class="gap" aria-hidden="true">…</span>` : html`<button class="pg" data-page="${n}" aria-label="Page ${n}" aria-current="${n === page ? 'page' : 'false'}">${n}</button>`)}
+            <button class="btn btn-sm" data-step="1" ${page === pages ? 'disabled' : ''}>Next ${raw(SVG.right)}</button>
+          </nav>` : ''}
+        </div>`.s
       : list.length ? html`<div class="empty">No checks match.<button class="btn" id="clear">Clear search and filter</button></div>`.s
       : html`<div class="empty">No checks yet.<a class="btn btn-primary" href="#/">Start your first check</a></div>`.s
-    const c = $('#clear'); if (c) c.onclick = () => { q = ''; f = 'All'; $('#q').value = ''; render() }
+    const c = $('#clear'); if (c) c.onclick = () => { f = 'All'; page = 1; $('#q').value = ''; render(); $('#q').focus() }
+    const sp = new URLSearchParams()
+    if (f !== 'All') sp.set('f', f)
+    if (query()) sp.set('q', query())
+    if (page > 1) sp.set('page', page)
+    const want = `#/runs${sp.size ? `?${sp}` : ''}`
+    if (location.hash !== want) history.replaceState(null, '', want) // no hashchange, so no re-route
   }
-  $('#q').oninput = e => { q = e.target.value.trim().toLowerCase(); render() }
-  $('#filters').onclick = e => { const b = e.target.closest('[data-f]'); if (b) { f = b.dataset.f; render() } }
+  $('#q').oninput = () => { page = 1; render() }
+  $('#filters').onclick = e => { const b = e.target.closest('[data-f]'); if (b) { f = b.dataset.f; page = 1; render() } }
+  $('#histCard').onclick = e => {
+    const b = e.target.closest('[data-page],[data-step]')
+    if (!b || b.disabled) return
+    page = b.dataset.page ? Number(b.dataset.page) : page + Number(b.dataset.step)
+    render()
+    // Bring the first row of the new page into view, just under the sticky bar.
+    const top = $('#histWrap').getBoundingClientRect().top + window.scrollY - $('.appbar').offsetHeight - 12
+    if (window.scrollY > top) window.scrollTo(0, top)
+    announce(`Page ${page}. ${$('.hist-foot span').textContent}`)
+  }
   render()
 }
 
 // ---------- screen: run ----------
 async function showRun(id) {
   const s = await api(`/api/runs/${id}`).catch(() => null)
-  if (!s) { view.innerHTML = html`<div class="empty card">This check doesn’t exist any more.<a class="btn" href="#/runs">Back to history</a></div>`.s; return }
+  if (!s) { document.title = 'Check not found · Feasibility check'; view.innerHTML = html`<div class="empty card"><h1 class="h-sm">This check doesn’t exist any more</h1><a class="btn" href="#/runs">Back to history</a></div>`.s; return }
   const run = { ...s, checks: { ...(s.checks || {}) }, seq: -1, feed: [], human: null, errors: [], open: new Set(), touched: new Set(), confirmCancel: false, progressStage: null, pinned: true }
   const isLive = () => isLiveStatus(run.status)
+  // Ticks in "Check these by hand" are kept on this computer, per check.
+  const mcKey = `feas.manual.${id}`
+  const mcDone = () => { try { return JSON.parse(localStorage.getItem(mcKey)) || [] } catch { return [] } }
   const finishedAtLoad = !isLive()
   document.title = `${run.input.name} · Feasibility check`
   if (s.status === 'elsewhere') {
@@ -466,17 +597,20 @@ async function showRun(id) {
     return
   }
   view.innerHTML = html`<div class="runhead" id="head"></div><div id="turn"></div><div id="notes"></div><div id="result"></div>
-    <div class="runbody">
-      <div class="journey" id="journey"></div>
+    <div class="runbody" id="runbody">
+      <section class="evidence" aria-labelledby="evTitle">
+        <div class="sec-head hidden" id="evHead"><h2 id="evTitle">Evidence for each page</h2><span class="faint">Open a page for its checks and screenshot.</span></div>
+        <div class="journey" id="journey" aria-labelledby="evTitle"></div>
+      </section>
       <section class="card activity" aria-labelledby="actTitle">
-        <div class="card-head"><h2 id="actTitle">What’s happening</h2></div>
+        <div class="card-head"><h2 id="actTitle">What’s happening</h2><button class="btn btn-sm btn-quiet hidden" id="actToggle" aria-controls="feed" aria-expanded="true">Hide</button></div>
         <div class="feed" id="feed" role="log" aria-live="polite" aria-relevant="additions"></div>
         <button class="btn btn-sm jump hidden" id="jump">Jump to latest</button>
       </section>
     </div>`.s
   const feedEl = $('#feed')
 
-  const renderHead = () => {
+  const drawHead = () => {
     const st = buildStages(run)
     const cur = st.findIndex(x => x.current)
     let meta
@@ -485,35 +619,34 @@ async function showRun(id) {
     else meta = html`${statusWord(run.status)}${run.endedAt ? html` · took ${took(run.endedAt - run.startedAt)}` : ''} · ${when(run.startedAt)}`
     $('#head').innerHTML = html`
       <div class="row">
-        <div class="title"><h1>${run.input.name}</h1>${run.input.client ? html`<span class="faint">for ${run.input.client}</span>` : ''}${safeUrl(run.input.url) ? html`<a href="${run.input.url}" target="_blank" rel="noopener">${hostOf(run.input.url)} ↗</a>` : hostOf(run.input.url)}</div>
+        <div class="title"><h1 id="runTitle">${run.input.name}</h1>${run.input.client ? html`<span class="faint">for ${run.input.client}</span>` : ''}${safeUrl(run.input.url) ? html`<a href="${run.input.url}" target="_blank" rel="noopener">${hostOf(run.input.url)} ↗</a>` : hostOf(run.input.url)}</div>
         <div class="meta">${meta}</div>
         ${isLive() && !run.confirmCancel ? html`<button class="btn btn-sm btn-danger" data-act="cancel">Cancel</button>` : ''}
-        ${!isLive() ? html`<a class="btn btn-sm" href="#/?again=${run.id}">Run again</a>` : ''}
+        ${!isLive() && !run.next?.steps?.some(s => s.action === 'runAgain') ? html`<a class="btn btn-sm" href="#/?again=${run.id}">Run again</a>` : ''}
       </div>
       ${run.confirmCancel ? html`<div class="notice warn row"><span style="flex:1">Cancel this check? Results so far are kept.</span><button class="btn btn-sm" data-act="keep">Keep running</button><button class="btn btn-sm btn-danger" data-act="reallycancel">Cancel check</button></div>` : ''}
       ${isLive() ? html`<div class="progress" aria-hidden="true">${st.map(x => html`<i class="${x.current ? 'current' : SEG[x.status] || ''}" title="${x.name}"></i>`)}</div>` : ''}`.s
   }
 
-  const answer = a => api(`/api/runs/${id}/human`, { method: 'POST', body: JSON.stringify({ answer: a }) }).catch(e => toast(e.message))
+  const answer = a => api(`/api/runs/${id}/human`, { method: 'POST', body: JSON.stringify({ answer: a }) }).catch(e => toast(e.message, true))
   const renderTurn = () => {
     const box = $('#turn')
     if (!run.human) { box.innerHTML = ''; return }
     const q = run.human.q, win = q.browser === 'neo' ? 'BrowserOS' : 'Chrome'
     const vendor = q.vendor && !/unknown/i.test(q.vendor) ? q.vendor.charAt(0).toUpperCase() + q.vendor.slice(1) + ' ' : ''
-    box.innerHTML = html`<section class="turn" role="alertdialog" aria-labelledby="turnTitle" aria-describedby="turnMsg">
+    box.innerHTML = html`<section class="turn" role="region" aria-labelledby="turnTitle" aria-describedby="turnMsg">
       <div class="top">Your turn<span class="count" id="turnCount">${mmss(run.human.deadline - Date.now())} left</span></div>
       ${q.kind === 'captcha'
-        ? html`<h2 id="turnTitle">Go to the ${win} window and complete the ${vendor}check</h2>
+        ? html`<h2 id="turnTitle" tabindex="-1">Go to the ${win} window and complete the ${vendor}check</h2>
                <p id="turnMsg">${q.message}</p>
                <div class="actions">
                  <button class="btn btn-primary" data-answer="solved">Done, it’s solved</button>
                  <button class="btn" data-answer="cant_solve">I can’t solve it</button>
                  <button class="btn btn-quiet" data-answer="not_captcha">There’s no check on the page</button>
-                 <label class="chime"><input type="checkbox" id="chime" ${localStorage.getItem('feas.chime') === '1' ? 'checked' : ''}> Play a sound</label>
                </div>
                <p class="faint" style="font-size:12px">If you can’t solve it, we try the other browser. A bot check never makes a retailer not feasible.</p>`
         : q.kind === 'vpn'
-        ? html`<h2 id="turnTitle">Turn on a VPN${q.country ? html` set to ${q.country}` : ''}</h2>
+        ? html`<h2 id="turnTitle" tabindex="-1">Turn on a VPN${q.country ? html` set to ${q.country}` : ''}</h2>
                <p id="turnMsg">${q.message || `The website only opens from ${q.country || 'its own country'}. Turn on a VPN for that country on this computer, then click Done.`}</p>
                <p class="faint" style="font-size:12px">After you click Done, the page is reloaded fresh and the check carries on with the VPN on. Leave the VPN on until the check finishes.</p>
                <div class="actions">
@@ -521,7 +654,7 @@ async function showRun(id) {
                  <button class="btn" data-answer="no_vpn">I can’t use a VPN</button>
                </div>`
         : q.kind === 'login'
-        ? html`<h2 id="turnTitle">This site needs a login to show prices</h2>
+        ? html`<h2 id="turnTitle" tabindex="-1">This site needs a login to show prices</h2>
                <p id="turnMsg">Choose one.${q.url ? html` Sign-in page: <span class="mono">${pathOf(q.url)}</span>` : ''}</p>
                <div class="actions">
                  <button class="btn btn-primary" data-answer="signed_in">I’ve signed in myself in ${WIN(q.browser)}</button>
@@ -536,12 +669,12 @@ async function showRun(id) {
                  <div class="error hidden" id="lgErr" role="alert"></div>
                </form>
                <p class="faint" style="font-size:12px">With no login, the result will be “Needs CSM” so the client can provide one.</p>`
-        : html`<h2 id="turnTitle">The check needs your choice</h2><p id="turnMsg">${q.message}</p>
+        : html`<h2 id="turnTitle" tabindex="-1">The check needs your choice</h2><p id="turnMsg">${q.message}</p>
                <div class="actions">${(q.options || []).map(o => html`<button class="btn" data-answer="${o}">${o}</button>`)}
                  <form id="freeForm" class="row" style="gap:6px"><input class="input" id="free" placeholder="Or type an answer" style="height:36px;width:240px" aria-label="Your answer"><button class="btn">Send</button></form></div>`}
     </section>`.s
-    const first = box.querySelector('[data-answer]') || $('#free'); first && first.focus()
-    const ch = $('#chime'); if (ch) ch.onchange = () => localStorage.setItem('feas.chime', ch.checked ? '1' : '0')
+    // New question: say it and move focus to the heading (not to a button, so a stray Enter answers nothing).
+    if (run.turnShown !== q) { run.turnShown = q; $('#turnTitle').focus(); announce(`Your turn: ${$('#turnTitle').textContent}`) }
     const ff = $('#freeForm'); if (ff) ff.onsubmit = e => { e.preventDefault(); const v = $('#free').value.trim(); if (v) answer(v) }
     const lf = $('#loginForm')
     if (lf) lf.onsubmit = async e => {
@@ -559,7 +692,7 @@ async function showRun(id) {
     $('#notes').innerHTML = run.errors.length && isLive() ? html`<div class="notice bad">${friendly(run.errors[run.errors.length - 1])}</div>`.s : ''
   }
 
-  const renderResult = () => {
+  const drawResult = () => {
     const box = $('#result')
     if (isLive()) { box.innerHTML = ''; return }
     const vd = run.verdict || { core: 'Incomplete' }, V = VERDICT[vd.core] || VERDICT.Incomplete, n = run.next || { steps: [] }
@@ -569,49 +702,54 @@ async function showRun(id) {
       copyUrls: urls.length ? html`<button class="btn btn-sm" data-act="copyUrls">${raw(SVG.copy)} Copy test URLs</button>` : html`<span class="faint" style="font-size:12.5px">No test URLs were collected</span>`,
       runAgain: html`<a class="btn btn-sm btn-primary" href="#/?again=${run.id}">Run again</a>`
     })[st.action] || ''
-    const opt = Object.entries(vd.optional || {})
+    const pages = run.pages || []
+    const done = mcDone()
     box.innerHTML = html`<section class="card result" aria-labelledby="verdictTitle">
       <div class="vline">
-        <span class="s-${V.s}">${si(V.s)}</span><h2 id="verdictTitle" class="s-${V.s}">${vd.withoutPrices ? 'Feasible (without prices)' : vd.core}</h2>
-        ${opt.length ? html`<div class="opts-inline">${opt.map(([k, x]) => html`<span>${k === 'mla' ? 'Store pages' : 'Banners'}: <b style="font-weight:500;color:var(--ink)">${x}</b></span>`)}</div>` : ''}
+        <span class="s-${V.s}">${si(V.s)}</span><h2 id="verdictTitle" class="s-${V.s}" tabindex="-1">${vd.withoutPrices ? 'Feasible (without prices)' : vd.core}</h2>
       </div>
       <p class="reason">${run.endReason === 'rate_limited' ? `Claude’s usage limit was reached${run.rateLimit?.resetsAt ? `; it resets at ${clock(run.rateLimit.resetsAt * 1000)} ${zone}` : ''}. Results so far are below. Run the check again after the reset.` : n.headline || run.reason || ''}</p>
-      ${n.quote ? html`<p class="quote">${n.quote}</p>` : ''}
-      ${(run.warnings || []).filter(w => /already onboarded/i.test(w)).map(w => html`<div class="notice warn">${w}</div>`)}
-      ${(n.notes && n.notes.length ? n.notes : n.note ? [n.note] : []).map(t => html`<p class="note"><span class="s-bypass_needed">${si(/^Login/.test(t) ? 'account_needed' : 'bypass_needed', true)}</span><span>${t}</span></p>`)}
-      ${n.notes && n.notes.length ? html`<p class="note faint" style="padding-left:24px">None of this blocks feasibility.</p>` : ''}
+      ${(run.warnings || []).filter(w => /already onboarded/i.test(w)).map(w => html`<div class="notice warn">${dupText(w)}</div>`)}
+      ${n.clientNote ? html`<p class="note"><span class="s-needs_csm">${si('needs_csm', true)}</span><span>${n.clientNote}</span></p>` : ''}
+      ${pages.length ? html`<table class="pages" role="table" aria-label="Result per page type">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Page type</th><th role="columnheader" scope="col">Feasibility</th><th role="columnheader" scope="col">Notes</th></tr></thead>
+        <tbody role="rowgroup">${pages.map(r => html`<tr role="row">
+          <th role="rowheader" scope="row">${linkable(r.url) ? html`<a href="${r.url}" target="_blank" rel="noopener">${r.name}<span aria-hidden="true"> ↗</span><span class="sr-only"> (opens the page)</span></a>` : r.name}${r.optional ? html`<small>Asked by the ticket</small>` : ''}</th>
+          <td role="cell">${label(PAGE_STATE[r.state] || 'unknown', r.word)}</td>
+          <td role="cell" class="note">${r.note}</td>
+        </tr>`)}</tbody>
+      </table>` : ''}
+      ${n.risks?.length ? html`<div class="risks"><h3>Risks for onboarding</h3><ul>${n.risks.map(t => html`<li>${t}</li>`)}</ul><p class="note faint">${n.riskNote}</p></div>` : ''}
       <hr>
-      ${n.priceDecision && run.decision !== 'ask_csm' ? html`<div class="decide">
+      ${n.priceDecision ? html`<div class="decide">
         <h3>Prices are the only thing missing</h3>
-        <p>Some retailers are onboarded without prices. You can decide that here, or ask the CSM.</p>
+        <p>Some retailers are onboarded without prices, but only when the CSM agrees. Ask the CSM the question below. If they approve, record it here.</p>
         <div class="row" style="gap:10px">
-          <button class="btn btn-primary" data-decide="no_price">Onboard without prices</button>
-          <button class="btn" data-decide="ask_csm">Ask the CSM</button>
+          <button class="btn btn-primary" data-decide="no_price">CSM approved: onboard without prices</button>
         </div>
       </div>` : ''}
-      ${n.priceDecision && run.decision === 'ask_csm' ? html`<p class="note faint">You chose to ask the CSM. <button class="linkbtn" data-decide="">Change decision</button></p>` : ''}
-      ${vd.withoutPrices ? html`<p class="note faint">Decided${run.decisionAt ? ` on ${when(run.decisionAt)}` : ''}: onboard without prices. <button class="linkbtn" data-decide="">Change decision</button></p>` : ''}
+      ${vd.withoutPrices ? html`<p class="note faint">CSM approved${run.decisionAt ? ` on ${when(run.decisionAt)}` : ''}: onboard without prices. <button class="linkbtn" data-decide="">Undo approval</button></p>` : ''}
       <h3>What to do next</h3>
       <ol class="steps">${n.steps.map(st => html`<li><div><span>${st.text}</span>${acts(st)}</div></li>`)}</ol>
       ${n.csmQuestions?.length ? html`<h3>Questions for the CSM</h3><ul class="qlist">${n.csmQuestions.map((q, i) => html`<li><span>${q}</span><button class="btn btn-sm" data-q="${i}">${raw(SVG.copy)} Copy</button></li>`)}</ul>` : ''}
-      ${n.manualChecklist?.length ? html`<h3>Check these by hand</h3><ul class="mlist">${n.manualChecklist.map(m => html`<li>
-          <div class="row"><b style="font-weight:600;flex:1;text-transform:capitalize">${m.page}</b>${safeUrl(m.url) ? html`<a class="btn btn-sm" href="${m.url}" target="_blank" rel="noopener">${raw(SVG.ext)} Open the page</a>` : html`<span class="faint">No address found</span>`}</div>
-          <ul>${m.items.map(it => html`<li><input type="checkbox" aria-label="${it}"> ${it}</li>`)}</ul></li>`)}</ul>` : ''}
-      ${run.jira ? html`<details class="preview"><summary>Preview the report</summary><div class="jira">${raw(run.jira.html)}</div></details>` : ''}
+      ${n.manualChecklist?.length ? html`<h3>Check these by hand</h3><p class="note faint">Ticks are kept on this computer and added to the copied report.</p><ul class="mlist">${n.manualChecklist.map(m => html`<li>
+          <div class="row"><b style="font-weight:600;flex:1">${m.page}</b>${safeUrl(m.url) ? html`<a class="btn btn-sm" href="${m.url}" target="_blank" rel="noopener">${raw(SVG.ext)} Open the page</a>` : html`<span class="faint">No address found</span>`}</div>
+          <ul>${m.items.map(it => html`<li><label><input type="checkbox" data-mc="${m.page}|${it}" ${done.includes(`${m.page}|${it}`) ? 'checked' : ''}> ${it}</label></li>`)}</ul></li>`)}</ul>` : ''}
+      ${run.jira && Object.keys(run.checks || {}).length ? html`<details class="preview"><summary>Preview the report</summary><div class="jira">${raw(run.jira.html)}</div></details>` : ''}
     </section>`.s
   }
 
-  const renderJourney = () => {
+  const drawJourney = () => {
     const st = buildStages(run)
     for (const x of st) {
       if (run.touched.has(x.id)) continue
-      const want = x.current || (!isLive() && ['fail', 'needs_csm', 'blocked'].includes(x.status))
+      const want = x.current // finished runs: the table above shows the result; the evidence starts folded
       want ? run.open.add(x.id) : run.open.delete(x.id)
     }
     $('#journey').innerHTML = st.map(x => {
       const expandable = x.recs.length || x.current
       const open = run.open.has(x.id) && expandable
-      const sum = x.current && !x.recs.length ? (run.progressNote || 'Checking…') : x.current ? (run.progressNote || x.recs.map(c => c.phrase).join(' · ')) : x.status === 'pending' ? '' : x.status === 'notrun' ? 'Not checked' : [...new Set(x.recs.map(c => c.phrase || STATUS[c.status]?.word))].join(' · ')
+      const sum = x.current && !x.recs.length ? (run.progressNote || 'Checking…') : x.current ? (run.progressNote || x.recs.map(c => c.phrase).join(' · ')) : x.status === 'pending' ? '' : x.status === 'notrun' ? 'Not checked' : perPage(x) ? x.recs.map(c => `${BANNER_PAGE[c.page] || c.page}: ${c.phrase || STATUS[c.status]?.word}`).join(' · ') : [...new Set(x.recs.map(c => c.phrase || STATUS[c.status]?.word))].join(' · ')
       return html`<div class="stage ${x.current ? 'current' : ''} ${x.status === 'pending' && !x.current ? 'pending' : ''}" ${open ? 'open' : ''}>
         <button aria-expanded="${!!open}" ${expandable ? '' : 'disabled'} data-toggle="${x.id}">
           ${si(x.current ? 'current' : x.status)}
@@ -621,7 +759,7 @@ async function showRun(id) {
         </button>
         ${open ? html`<div class="stage-body ${x.shot ? '' : 'noshot'}">
           <div class="checks">
-            ${x.recs.map(c => html`<div class="check">${si(c.status, true)}<div><b>${AREA[c.area]} <span>· ${c.phrase || STATUS[c.status]?.word}</span></b><p>${c.evidence}</p></div></div>`)}
+            ${x.recs.map(c => html`<div class="check">${si(softFail(x, c, x.recs) ? 'notrun' : c.status, true)}<div><b>${checkName(x, c)} <span>· ${c.phrase || STATUS[c.status]?.word}</span></b><p>${c.evidence}</p></div></div>`)}
             ${x.current ? html`<div class="check"><span class="si sm s-current"><span class="spin" style="width:12px;height:12px"></span></span><div><b class="faint" style="font-weight:400">Still checking this page…</b></div></div>` : ''}
             ${x.url ? html`<div class="urlbar"><span title="${x.url}">${x.url}</span><button class="btn btn-quiet" data-copy="${x.url}" aria-label="Copy address" title="Copy address">${raw(SVG.copy)}</button>${safeUrl(x.url) ? html`<a class="btn btn-quiet" href="${x.url}" target="_blank" rel="noopener" aria-label="Open page" title="Open page">${raw(SVG.ext)}</a>` : ''}</div>` : ''}
           </div>
@@ -658,8 +796,45 @@ async function showRun(id) {
   }
   $('#jump').onclick = () => { run.pinned = true; feedEl.scrollTop = feedEl.scrollHeight; $('#jump').classList.add('hidden') }
 
-  const renderAll = () => { renderHead(); renderTurn(); renderNotes(); renderResult(); renderJourney() }
+  const renderHead = () => keepFocus($('#head'), drawHead, '[data-act="cancel"]')
+  const renderResult = () => keepFocus($('#result'), drawResult, '#verdictTitle')
+  const renderJourney = () => keepFocus($('#journey'), drawJourney)
 
+  // While a check runs, the activity feed sits beside the pages. Once it ends, the result table leads,
+  // the page cards become evidence below it and the activity log is folded away.
+  const renderLayout = () => {
+    const live = isLive()
+    if (live) run.logOpen = true
+    else if (run.logOpen === undefined || run.wasLive) { run.logOpen = false; run.wasLive = false }
+    if (live) run.wasLive = true
+    $('#runbody').classList.toggle('done', !live)
+    $('#evHead').classList.toggle('hidden', live)
+    $('#actTitle').textContent = live ? 'What’s happening' : 'Activity log'
+    const t = $('#actToggle')
+    t.classList.toggle('hidden', live)
+    t.textContent = run.logOpen ? 'Hide' : 'Show'
+    t.setAttribute('aria-expanded', String(run.logOpen))
+    feedEl.classList.toggle('hidden', !run.logOpen)
+    if (!run.logOpen) $('#jump').classList.add('hidden')
+  }
+  const renderAll = () => { renderHead(); renderTurn(); renderNotes(); renderResult(); renderJourney(); renderLayout() }
+
+  // What the user ticked in "Check these by hand" goes into the copied report.
+  const withHandChecks = (text, asHtml) => {
+    const ticked = mcDone().filter(x => (run.next?.manualChecklist || []).some(m => x.startsWith(`${m.page}|`)))
+    if (!ticked.length) return text
+    const items = ticked.map(x => x.replace('|', ': '))
+    return asHtml ? `${text}\n<p><strong>Checked by hand:</strong></p><ul>${items.map(t => `<li>${esc(t)}</li>`).join('')}</ul>`
+      : `${text}\n\n**Checked by hand:**\n${items.map(t => `- ${t}`).join('\n')}`
+  }
+  view.onchange = e => {
+    const c = e.target.closest('[data-mc]')
+    if (!c) return
+    const set = new Set(mcDone())
+    c.checked ? set.add(c.dataset.mc) : set.delete(c.dataset.mc)
+    localStorage.setItem(mcKey, JSON.stringify([...set]))
+  }
+  $('#actToggle').onclick = () => { run.logOpen = !run.logOpen; renderLayout(); if (run.logOpen) feedEl.scrollTop = feedEl.scrollHeight }
   view.onclick = e => {
     const t = e.target.closest('[data-toggle],[data-act],[data-answer],[data-copy],[data-shot],[data-q],[data-decide]')
     if (!t) return
@@ -669,8 +844,8 @@ async function showRun(id) {
       const decision = t.dataset.decide || null
       t.disabled = true
       return api(`/api/runs/${id}/decision`, { method: 'POST', body: JSON.stringify({ decision }) })
-        .then(s2 => { Object.assign(run, { verdict: s2.verdict, reason: s2.reason, next: s2.next, jira: s2.jira, decision: s2.decision, decisionAt: s2.decisionAt }); renderResult(); toast(decision === 'no_price' ? 'Marked feasible without prices' : decision === 'ask_csm' ? 'Keeping it with the CSM' : 'Decision cleared') })
-        .catch(er => { t.disabled = false; toast(er.message) })
+        .then(s2 => { Object.assign(run, { verdict: s2.verdict, reason: s2.reason, next: s2.next, jira: s2.jira, decision: s2.decision, decisionAt: s2.decisionAt }); renderResult(); toast(decision === 'no_price' ? 'CSM approval recorded: feasible without prices' : 'CSM approval removed') })
+        .catch(er => { t.disabled = false; toast(er.message, true) })
     }
     if (t.dataset.copy) return copy(t.dataset.copy, null, 'Address copied')
     if (t.dataset.q) return copy(run.next.csmQuestions[Number(t.dataset.q)], null, 'Question copied')
@@ -683,9 +858,9 @@ async function showRun(id) {
       case 'showLogin': $('#loginForm').classList.remove('hidden'); $('#lgUser').focus(); break
       case 'cancel': run.confirmCancel = true; renderHead(); $('[data-act="keep"]').focus(); break
       case 'keep': run.confirmCancel = false; renderHead(); break
-      case 'reallycancel': run.confirmCancel = false; renderHead(); api(`/api/runs/${id}/cancel`, { method: 'POST' }).then(() => toast('Cancelling…')).catch(er => toast(er.message)); break
-      case 'copyReport': run.jira && copy(run.jira.md, run.jira.html, 'Report copied. Paste it into the ticket.'); break
-      case 'copyMd': run.jira && copy(run.jira.md, null, 'Report copied as plain text'); break
+      case 'reallycancel': run.confirmCancel = false; renderHead(); api(`/api/runs/${id}/cancel`, { method: 'POST' }).then(() => toast('Cancelling…')).catch(er => toast(er.message, true)); break
+      case 'copyReport': run.jira && copy(withHandChecks(run.jira.md), withHandChecks(run.jira.html, true), 'Report copied. Paste it into the ticket.'); break
+      case 'copyMd': run.jira && copy(withHandChecks(run.jira.md), null, 'Report copied as plain text'); break
       case 'copyUrls': copy(urlsText(), null, 'Test URLs copied'); break
     }
   }
@@ -743,7 +918,7 @@ async function showRun(id) {
     const t = $('#timer'); if (t && ['running', 'waiting_human'].includes(run.status)) t.textContent = mmss(Date.now() - run.startedAt)
     const c = $('#turnCount'); if (c && run.human) c.textContent = `${mmss(Math.max(0, run.human.deadline - Date.now()))} left`
   }, 1000)
-  cleanup = () => { es.close(); clearInterval(tick); view.onclick = null; setFavicon(false) }
+  cleanup = () => { es.close(); clearInterval(tick); view.onclick = null; view.onchange = null; setFavicon(false) }
 }
 
 // ---------- boot ----------

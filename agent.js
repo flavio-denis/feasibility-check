@@ -3,7 +3,9 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { makeFeasServer } from './tools.js'
-import { probeScript } from './detect.js'
+import { probeScript, bannerProbeScript } from './detect.js'
+import { pagesOf } from './verdict.js'
+import { countryName } from './proxy.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CHROME_DEVTOOLS_MCP = 'chrome-devtools-mcp@1.12.0'
@@ -29,7 +31,7 @@ const RESULT_SCHEMA = {
     platform: { type: 'string' },
     storeInfo: { type: 'string' },
     mlaInfo: { type: 'string' },
-    bannerInfo: { type: 'string' },
+    bannerInfo: { type: 'string', description: 'One plain sentence about what the home page banners show. The counts come from record_check.' },
     clientBrands: { type: 'array', items: { type: 'string' }, description: 'Client brands seen on this site and used for the test pages; empty when none were found or no client was given' },
     clientInfo: { type: 'string', description: 'One plain sentence: which client brands were used on which page, or that none were found' },
     notes: { type: 'string', description: 'Overlay buttons, lazy loading, anything onboarding should know' },
@@ -41,20 +43,34 @@ const RESULT_SCHEMA = {
 // Read once at start-up, like the rest of the code, so a running app never mixes old and new rules.
 const PROMPT = readFileSync(join(HERE, 'prompt.md'), 'utf8')
 
+// Crawler-like visit: a second clean Chrome window whose traffic goes through the residential proxy helper.
+const PROXY_TOOLS = ['new_page', 'navigate_page', 'list_pages', 'select_page', 'close_page', 'take_screenshot', 'take_snapshot', 'evaluate_script', 'wait_for', 'fill', 'press_key', 'click']
+export const PROXY_LOAD = ` Its tools are not loaded yet: before your first proxy-window call, load them once with \`ToolSearch\` query \`select:${PROXY_TOOLS.map(t => `mcp__chrome-proxy__${t}`).join(',')}\`.`
+
 // Chrome is the fallback: its tools are deferred, so the agent loads them in one call before first use.
 export const CHROME_LOAD = ' Its tools are not loaded yet: before your first Chrome call, load them once with `ToolSearch` query `select:mcp__chrome-devtools__new_page,mcp__chrome-devtools__navigate_page,mcp__chrome-devtools__list_pages,mcp__chrome-devtools__select_page,mcp__chrome-devtools__close_page,mcp__chrome-devtools__take_snapshot,mcp__chrome-devtools__take_screenshot,mcp__chrome-devtools__evaluate_script,mcp__chrome-devtools__click,mcp__chrome-devtools__fill,mcp__chrome-devtools__fill_form,mcp__chrome-devtools__type_text,mcp__chrome-devtools__press_key,mcp__chrome-devtools__wait_for,mcp__chrome-devtools__handle_dialog` (max_results 20).'
+
+const PAGE_WORD = { category: 'category page', search: 'search page', detail: 'product page' }
+/** The chosen pages in plain words, e.g. "category page, product page" ("none" when only banners or store pages are asked). */
+export const chosenPages = input => pagesOf(input).map(p => PAGE_WORD[p]).join(', ') || 'none'
 
 function systemPrompt(run, neoAvailable, chromeAvailable) {
   return PROMPT
     .replaceAll('{{probeScript}}', probeScript())
+    // Replacer function: the script holds regexes, and a "$" pattern in a plain replacement string would be rewritten.
+    .replaceAll('{{bannerProbe}}', () => run.input.banner && !run.input.bannerPolicy ? bannerProbeScript() : '// not needed: no banner check in this run')
     .replaceAll('{{screenshotsDir}}', run.screenshotsDir)
     .replaceAll('{{banner}}', run.input.banner ? (run.input.bannerPolicy ? `no, already recorded by the app (${run.input.bannerPolicy})` : 'yes') : 'no')
     .replaceAll('{{mla}}', run.input.mla ? 'yes' : 'no')
+    .replaceAll('{{pages}}', chosenPages(run.input))
     .replaceAll('{{neoAvailable}}', neoAvailable ? 'yes' : 'no')
     .replaceAll('{{chromeAvailable}}', chromeAvailable ? 'yes' : 'no')
     .replaceAll('{{chromeLoad}}', neoAvailable && chromeAvailable ? CHROME_LOAD : '')
     .replaceAll('{{neoProfile}}', config.neoProfile)
     .replaceAll('{{client}}', run.input.client || 'none')
+    .replaceAll('{{proxy}}', run.input.proxy ? `yes, a residential proxy in ${countryName(run.input.proxyCountry) || 'any country (the retailer\'s country could not be worked out)'}` : 'no')
+    .replaceAll('{{proxyCountry}}', countryName(run.input.proxyCountry) || 'any country')
+    .replaceAll('{{proxyLoad}}', run.input.proxy ? PROXY_LOAD : '')
 }
 
 export function firstPrompt(input) {
@@ -62,8 +78,10 @@ export function firstPrompt(input) {
     `Retailer: ${input.name}`,
     `Home URL: ${input.url}`,
     `Client: ${input.client || 'none'}`,
+    `Pages to check: ${chosenPages(input)}`,
     `Banner check requested: ${input.banner ? (input.bannerPolicy ? `no, already recorded by the app (${input.bannerPolicy})` : 'yes') : 'no'}`,
     `MLA check requested: ${input.mla ? 'yes' : 'no'}`,
+    `Crawler-like visit through a proxy: ${input.proxy ? `yes (${countryName(input.proxyCountry) || 'any country'})` : 'no'}`,
     'Run the feasibility check now.'
   ].join('\n')
 }
@@ -102,7 +120,7 @@ export function sumTokens(modelUsage = {}) {
  * Runs the agent for one run. Mutates run.{sessionId, result, usage, rateLimit, endReason}.
  * run: { id, input, checks, screenshotsDir, dir, abort: AbortController, emit, recordCheck, waitForHuman }
  */
-export async function runAgent(run, { neoAvailable, chromeAvailable = true }) {
+export async function runAgent(run, { neoAvailable, chromeAvailable = true, proxyPort = null }) {
   let neoBound = false
   run.toolUses = run.toolUses || new Map()
   // BrowserOS neo is the primary browser; the clean chrome-devtools window is the fallback.
@@ -116,8 +134,17 @@ export async function runAgent(run, { neoAvailable, chromeAvailable = true }) {
     alwaysLoad: !neoAvailable,
     timeout: 120000
   }
+  if (proxyPort && chromeAvailable) mcpServers['chrome-proxy'] = {
+    command: 'npx',
+    args: ['-y', CHROME_DEVTOOLS_MCP, '--isolated', '--viewport', '1366x900', `--proxyServer=http://127.0.0.1:${proxyPort}`,
+      ...(config.chromePath ? ['--executablePath', config.chromePath] : [])],
+    alwaysLoad: false, // loaded with ToolSearch only for the crawler-like visit
+    timeout: 120000
+  }
+  const proxyOn = !!mcpServers['chrome-proxy']
+  if (!proxyOn && run.input.proxy) run.input.proxy = false // no Chrome: the visit cannot happen
 
-  const chromeDeferred = neoAvailable && chromeAvailable
+  const chromeDeferred = (neoAvailable && chromeAvailable) || proxyOn
   const fillCredentials = input => fillLogin(input, run.creds)
 
   const neoGuard = async input => {
@@ -142,8 +169,8 @@ export async function runAgent(run, { neoAvailable, chromeAvailable = true }) {
     strictMcpConfig: true, // only the servers declared here
     tools: chromeDeferred ? ['ToolSearch'] : [],
     mcpServers,
-    allowedTools: [...(chromeDeferred ? ['ToolSearch'] : []), 'mcp__feas__*', ...(neoAvailable ? ['mcp__browseros-neo__*'] : []), ...(chromeAvailable ? ['mcp__chrome-devtools__*'] : [])],
-    disallowedTools: [...NEO_DENY, 'mcp__chrome-devtools__upload_file'],
+    allowedTools: [...(chromeDeferred ? ['ToolSearch'] : []), 'mcp__feas__*', ...(neoAvailable ? ['mcp__browseros-neo__*'] : []), ...(chromeAvailable ? ['mcp__chrome-devtools__*'] : []), ...(proxyOn ? ['mcp__chrome-proxy__*'] : [])],
+    disallowedTools: [...NEO_DENY, 'mcp__chrome-devtools__upload_file', 'mcp__chrome-proxy__upload_file'],
     permissionMode: 'dontAsk',
     maxTurns: config.maxTurns,
     abortController: run.abort,
@@ -164,6 +191,15 @@ export async function runAgent(run, { neoAvailable, chromeAvailable = true }) {
 
   try {
     for await (const m of query({ prompt: firstPrompt(run.input), options })) {
+      if (m.type === 'system' && m.subtype === 'init') {
+        // BrowserOS without its paid "ultrafast" plan (server 0.0.104+) has no browser_target: every call then
+        // uses the profile in its "Default" folder, which must be the office profile. Nothing to bind.
+        const neoTools = (m.tools || []).filter(t => t.startsWith('mcp__browseros-neo__'))
+        if (neoTools.length && !neoTools.includes('mcp__browseros-neo__browser_target')) {
+          neoBound = true
+          run.emit('log', { text: 'BrowserOS cannot choose a profile here; using its default profile.' })
+        }
+      }
       handle(run, m)
     }
   } catch (e) {
@@ -215,6 +251,10 @@ function handle(run, m) {
           return
         }
         if (st('browseros-neo') === 'failed') run.emit('warning', { text: 'BrowserOS did not connect, so this check runs in Chrome only.' })
+        if (run.input?.proxy && !ok(st('chrome-proxy'))) {
+          run.input.proxy = false // the visit cannot happen: not required, and the result says "not tested through a proxy"
+          run.emit('warning', { text: 'The proxy browser window did not start, so this check is not tested through a proxy.' })
+        }
         run.emit('log', { text: `Agent started · model ${m.model} · MCP: ${(m.mcp_servers || []).map(s => `${s.name}=${s.status}`).join(', ')}` })
       } else if (m.subtype === 'api_retry') {
         run.emit('log', { text: `API retry ${m.attempt} (${m.error_status || ''})` })
@@ -250,7 +290,7 @@ function handle(run, m) {
             const name = `shot-${String(++run.shotCount).padStart(3, '0')}.${ext}`
             try { writeFileSync(join(run.screenshotsDir, name), Buffer.from(img.source.data, 'base64')); run.lastShot = name; run.lastShotAt = Date.now() } catch {}
           }
-        } else if (/chrome-devtools__take_screenshot$/.test(use.name) && use.input.filePath) {
+        } else if (/chrome-(devtools|proxy)__take_screenshot$/.test(use.name) && use.input.filePath) {
           const name = basename(use.input.filePath)
           if (existsSync(join(run.screenshotsDir, name))) { run.lastShot = name; run.lastShotAt = Date.now() }
         }
